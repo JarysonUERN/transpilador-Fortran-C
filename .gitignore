@@ -1,0 +1,5 @@
+# Binarios compilados
+*.exe
+
+# Codigo C gerado pelo transpilador nos testes
+/tests/*.c
