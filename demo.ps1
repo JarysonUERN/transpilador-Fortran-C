@@ -114,9 +114,8 @@ Show-Scene 6 "Limitacao: comando ainda nao suportado"
 $erro = Join-Path $env:TEMP "erro_demo.f90"
 $conteudo = @"
 program erro
-  integer :: x
-  x = 1
-  call soma(x)
+  integer :: m(3, 3)
+  m(1, 1) = 1
 end program erro
 "@
 Set-Content -LiteralPath $erro -Value $conteudo -Encoding ASCII
@@ -132,4 +131,4 @@ Pause-Scene "encerramento"
 
 Show-Scene 7 "Encerramento"
 Write-Host "Demonstracao concluida."
-Write-Host "Proximos passos: funcoes, sub-rotinas e vetores."
+Write-Host "Proximos passos: arrays multidimensionais, modulos e tipos derivados."
