@@ -1,3 +1,8 @@
+"""fortc - transpilador de um subconjunto de Fortran 90 (formato livre) para C99.
+
+Sem dependencias externas e sem geradores de parser (flex/bison). Analisador
+lexico manual + analisador sintatico descendente recursivo + gerador de C.
+"""
 
 import os
 import re
@@ -18,8 +23,8 @@ TokenType = Enum("TokenType", (
 T = TokenType
 
 NodeKind = Enum("NodeKind", (
-    "PROGRAM BLOCK DECL ASSIGN IF DO SELECT READ WRITE STOP "
-    "INT REAL STRING VAR BINARY UNARY CALL TRUE FALSE"
+    "PROGRAM BLOCK DECL ASSIGN INDEX IF DO SELECT READ WRITE STOP EXIT CYCLE "
+    "RETURN NOOP CALLSTMT INT REAL STRING VAR CALL BINARY UNARY TRUE FALSE"
 ))
 NK = NodeKind
 
@@ -44,6 +49,10 @@ def tok_name(t):
 # Lexer
 # ---------------------------------------------------------------------------
 
+class LexError(Exception):
+    pass
+
+
 @dataclass
 class Token:
     type: TokenType
@@ -67,6 +76,12 @@ DOT_OPS = {
 
 SINGLE = {
     "+": T.PLUS, "-": T.MINUS, "(": T.LPAREN, ")": T.RPAREN, ",": T.COMMA, ";": T.SEMI,
+}
+
+# Palavras compostas com 'end' que o lexer desmembra em (end + palavra).
+END_COMPOUND = {
+    "enddo", "endif", "endselect", "endprogram", "endfunction",
+    "endsubroutine", "endmodule", "endtype",
 }
 
 
@@ -122,11 +137,12 @@ def lex(src):
                     continue
                 i += 1
                 col += 1
+            if i >= n or src[i] != quote:
+                raise LexError(f"string sem fechamento (linha {line})")
             content = src[start + 1:i].replace(quote * 2, quote)
             toks.append(Token(T.STRING, content, 0.0, 0, line, startcol))
-            if i < n and src[i] == quote:
-                i += 1
-                col += 1
+            i += 1
+            col += 1
             continue
 
         if c in DIGIT or (c == "." and i + 1 < n and src[i + 1] in DIGIT):
@@ -181,7 +197,12 @@ def lex(src):
             while i < n and src[i] in IDENT_CHAR:
                 i += 1
                 col += 1
-            toks.append(Token(T.IDENT, src[start:i].lower(), 0.0, 0, line, startcol))
+            word = src[start:i].lower()
+            if word in END_COMPOUND:
+                toks.append(Token(T.IDENT, "end", 0.0, 0, line, startcol))
+                toks.append(Token(T.IDENT, word[3:], 0.0, 0, line, startcol + 3))
+            else:
+                toks.append(Token(T.IDENT, word, 0.0, 0, line, startcol))
             continue
 
         if c == ".":  # operadores .and. .or. ... ou erro
@@ -192,10 +213,8 @@ def lex(src):
             txt = src[start:i].lower()
             ty = DOT_OPS.get(txt)
             if ty is None:
-                toks.append(Token(T.EOF, None, 0.0, 0, line, startcol))
-                i, col = start + 1, startcol + 1
-            else:
-                toks.append(Token(ty, txt, 0.0, 0, line, startcol))
+                raise LexError(f"operador '{txt}' desconhecido (linha {line})")
+            toks.append(Token(ty, txt, 0.0, 0, line, startcol))
             continue
 
         startcol = col
@@ -258,10 +277,8 @@ def lex(src):
                 ty = T.GT
         elif c in SINGLE:
             ty = SINGLE[c]
-        else:  # caractere desconhecido: ignora
-            i += 1
-            col += 1
-            continue
+        else:  # caractere desconhecido
+            raise LexError(f"caractere inesperado '{c}' (linha {line})")
         i += 1
         col += 1
         toks.append(Token(ty, None, 0.0, 0, line, startcol))
@@ -296,11 +313,18 @@ class Node:
         self.dval = 0.0
         self.ival = 0
         self.char_len = 0
+        self.is_array = False
+        self.lo = None          # limite inferior (Node ou None = 1)
+        self.hi = None          # limite superior (Node ou None = assumido)
         self.write_fmt = False
         self.format_str = None
-        self.children = []   # lista de Node
-        self.cases = []      # condicoes (IF / SELECT)
-        self.blocks = []     # blocos correspondentes as condicoes
+        self.line = 0
+        self.children = []      # lista de Node
+        self.cases = []         # condicoes (IF / SELECT)
+        self.blocks = []        # blocos correspondentes as condicoes
+        self.args = []          # argumentos de chamada
+        self.arg_kws = []       # palavra-chave (nome) de cada argumento ou None
+        self.subs = []          # indices de um acesso a elemento de array
 
 
 def _bin(op, lhs, rhs, ty=None):
@@ -314,7 +338,7 @@ def _bin(op, lhs, rhs, ty=None):
 
 
 # ---------------------------------------------------------------------------
-# Tabela de simbolos
+# Tabela de simbolos (uma por unidade de programa)
 # ---------------------------------------------------------------------------
 
 @dataclass
@@ -322,21 +346,32 @@ class Sym:
     name: str
     type: VarType
     char_len: int = 0
+    lo: object = None          # Node | None
+    hi: object = None          # Node | None
     is_array: bool = False
     is_param: bool = False
+    is_dummy: bool = False
+    is_result: bool = False
+    init: object = None        # Node | None
+    declared: bool = True
 
 
-_symbols = {}
+@dataclass
+class Unit:
+    name: str
+    kind: str                 # "function" | "subroutine"
+    result: str               # nome da variavel de retorno (funcao)
+    params: list              # nomes dos parametros
+    syms: dict                # escopo local
+    body: list                # declaracoes + comandos
+    line: int = 0
 
 
-def sym_lookup(name):
-    return _symbols.get(name)
-
-
-def sym_add(name, ty, char_len=0):
-    s = Sym(name, ty, char_len)
-    _symbols[name] = s
-    return s
+@dataclass
+class Program:
+    main_syms: dict
+    main_body: list
+    units: list
 
 
 # ---------------------------------------------------------------------------
@@ -347,15 +382,27 @@ class ParseError(Exception):
     pass
 
 
+def implicit_type(name):
+    """Tipagem implicita do Fortran: i..n -> INTEGER, demais -> REAL."""
+    return VT.INT if name and name[0] in "ijklmn" else VT.REAL
+
+
 class Parser:
     def __init__(self, toks):
         self.toks = toks
         self.pos = 0
+        self.scope = {}
+        self.units = []
+        self.allow_whole_array = False
 
     # --- utilitarios -------------------------------------------------------
 
     def cur(self):
         return self.toks[self.pos]
+
+    def _peek(self, k):
+        j = self.pos + k
+        return self.toks[j] if j < len(self.toks) else self.toks[-1]
 
     def advance(self):
         if self.pos < len(self.toks) - 1:
@@ -392,9 +439,6 @@ class Parser:
         while self.cur().type in (T.NEWLINE, T.SEMI):
             self.advance()
 
-    def is_type_kw(self):
-        return any(self.is_kw(k) for k in ("integer", "real", "double", "character", "logical"))
-
     def at_stmt_end(self):
         return self.cur().type in (T.NEWLINE, T.SEMI, T.EOF)
 
@@ -408,57 +452,279 @@ class Parser:
                 d -= 1
             self.advance()
 
-    # --- declaracoes ------------------------------------------------------
+    def _lookup(self, name):
+        return self.scope.get(name)
 
-    def parse_decl(self, out):
-        char_len = 0
+    # --- unidades ----------------------------------------------------------
+
+    def _at_unit_header(self):
+        """Verdadeiro se a linha atual abre uma function/subroutine."""
+        k = self.pos
+        depth = 0
+        while k < len(self.toks):
+            t = self.toks[k]
+            if t.type in (T.NEWLINE, T.SEMI, T.EOF):
+                return False
+            if t.type in (T.EQUALS, T.DCOLON):
+                return False
+            if t.type is T.LPAREN:
+                depth += 1
+            if t.type is T.RPAREN:
+                depth -= 1
+            if t.type is T.IDENT and depth == 0 and t.text in ("function", "subroutine"):
+                return True
+            k += 1
+        return False
+
+    def _is_type_spec_start(self):
+        return self.is_kw("integer") or self.is_kw("real") or self.is_kw("double") \
+            or self.is_kw("character") or self.is_kw("logical")
+
+    def parse_type_spec(self):
+        """Le um especificador de tipo; retorna (VarType, char_len)."""
         if self.is_kw("integer"):
-            ty = VT.INT
             self.advance()
-        elif self.is_kw("real"):
-            ty = VT.REAL
+            return VT.INT, 0
+        if self.is_kw("real"):
             self.advance()
-        elif self.is_kw("double"):
+            return VT.REAL, 0
+        if self.is_kw("double"):
             self.advance()
             self.expect_kw("precision")
-            ty = VT.DOUBLE
-        elif self.is_kw("logical"):
-            ty = VT.BOOL
+            return VT.DOUBLE, 0
+        if self.is_kw("logical"):
             self.advance()
-        elif self.is_kw("character"):
-            ty = VT.CHAR
+            return VT.BOOL, 0
+        if self.is_kw("character"):
             self.advance()
+            char_len = 0
             if self.cur().type is T.STAR:
                 self.advance()
                 if self.cur().type is T.INT:
                     char_len = self.cur().ival
                     self.advance()
+                elif self.cur().type is T.LPAREN:
+                    self.advance()
+                    if self.cur().type is T.INT:
+                        char_len = self.cur().ival
+                        self.advance()
+                    self.expect(T.RPAREN, ")")
+                else:
+                    char_len = -1  # len=* (comprimento assumido)
             elif self.cur().type is T.LPAREN:
                 self.advance()
                 if self.is_kw("len"):
                     self.advance()
                     self.expect(T.EQUALS, "=")
-                if self.cur().type is T.INT:
+                if self.cur().type is T.STAR:
+                    self.advance()
+                    char_len = -1
+                elif self.cur().type is T.INT:
                     char_len = self.cur().ival
                     self.advance()
-                elif self.cur().type is T.STAR:
-                    self.advance()
-                    if self.cur().type is T.INT:
-                        char_len = self.cur().ival
-                        self.advance()
                 self.expect(T.RPAREN, ")")
+            return VT.CHAR, char_len
+        self.error(f"tipo de declaração desconhecido (linha {self.cur().line})")
+
+    def parse_unit(self):
+        parent = self.scope
+        self.scope = {}
+        self.skip_seps()
+
+        while self.is_kw("recursive") or self.is_kw("pure") or self.is_kw("elemental"):
+            self.advance()
+
+        type_spec = None
+        char_len = 0
+        if self._is_type_spec_start():
+            type_spec, char_len = self.parse_type_spec()
+
+        if self.is_kw("function"):
+            kind = "function"
+        elif self.is_kw("subroutine"):
+            kind = "subroutine"
         else:
-            self.error(f"tipo de declaração desconhecido (linha {self.cur().line})")
+            self.error(f"esperado 'function' ou 'subroutine' (linha {self.cur().line})")
+        self.advance()
+
+        if kind == "subroutine" and type_spec is not None:
+            self.error(f"sub-rotina não pode ter tipo de retorno (linha {self.cur().line})")
+        if kind == "function" and type_spec is VT.CHAR:
+            self.error(f"função com retorno CHARACTER não suportada (linha {self.cur().line})")
+
+        if self.cur().type is not T.IDENT:
+            self.error(f"esperado nome da unidade (linha {self.cur().line})")
+        uname = self.cur().text
+        self.advance()
+
+        params = []
+        if self.cur().type is T.LPAREN:
+            self.advance()
+            if self.cur().type is not T.RPAREN:
+                while True:
+                    if self.cur().type is not T.IDENT:
+                        self.error(f"esperado parâmetro (linha {self.cur().line})")
+                    params.append(self.cur().text)
+                    self.advance()
+                    if self.cur().type is T.COMMA:
+                        self.advance()
+                        continue
+                    break
+            self.expect(T.RPAREN, ")")
+
+        self.skip_seps()
+
+        result_name = uname
+        if kind == "function" and self.is_kw("result"):
+            self.advance()
+            self.expect(T.LPAREN, "(")
+            if self.cur().type is not T.IDENT:
+                self.error("esperado nome em result(...)")
+            result_name = self.cur().text
+            self.advance()
+            self.expect(T.RPAREN, ")")
+            self.skip_seps()
+
+        unit = Unit(name=uname, kind=kind, result=result_name, params=params,
+                    syms=self.scope, body=[], line=self.cur().line)
+
+        if kind == "function":
+            self.scope[result_name] = Sym(result_name,
+                                          type_spec if type_spec else VT.REAL,
+                                          char_len=char_len, is_result=True,
+                                          declared=type_spec is not None)
+        for p in params:
+            if p in self.scope:
+                self.error(f"parâmetro '{p}' duplicado (linha {self.cur().line})")
+            self.scope[p] = Sym(p, implicit_type(p), is_dummy=True, declared=False)
+
+        self._parse_unit_body(unit.body)
+        self.units.append(unit)
+        self.scope = parent
+
+    def _parse_unit_body(self, stmts):
+        self.skip_seps()
+        while True:
+            self.skip_seps()
+            if self.cur().type is T.EOF:
+                break
+            if self.is_kw("end"):
+                self.advance()
+                if self.is_kw("function") or self.is_kw("subroutine"):
+                    self.advance()
+                if self.cur().type is T.IDENT:
+                    self.advance()
+                break
+            if self.is_kw("contains"):
+                self.error(f"'contains' aninhado não suportado (linha {self.cur().line})")
+            if self.is_kw("implicit"):
+                self._parse_implicit()
+                continue
+            if self._is_type_spec_start():
+                self.parse_decl(stmts)
+            else:
+                stmts.append(self.stmt())
+            self.skip_seps()
+
+    def _parse_implicit(self):
+        self.advance()  # implicit
+        if self.is_kw("none"):
+            self.advance()
+            return
+        while not self.at_stmt_end():
+            self.advance()
+
+    def program(self):
+        self.skip_seps()
+        if self.is_kw("program"):
+            self.advance()
+            if self.cur().type is T.IDENT:
+                self.advance()
+            self.skip_seps()
+
+        main_syms = {}
+        self.scope = main_syms
+        main_body = []
+
+        while True:
+            self.skip_seps()
+            if self.cur().type is T.EOF:
+                break
+            if self.is_kw("contains"):
+                self.advance()
+                while self.cur().type is not T.EOF and not self.is_kw("end"):
+                    self.parse_unit()
+                    self.skip_seps()
+                break
+            if self.is_kw("end"):
+                break
+            if self._at_unit_header():
+                self.parse_unit()
+                continue
+            if self.is_kw("implicit"):
+                self._parse_implicit()
+                continue
+            if self._is_type_spec_start():
+                self.parse_decl(main_body)
+            else:
+                main_body.append(self.stmt())
+            self.skip_seps()
+
+        if self.is_kw("end"):
+            self.advance()
+            if self.is_kw("program"):
+                self.advance()
+            if self.cur().type is T.IDENT:
+                self.advance()
+
+        return Program(main_syms, main_body, self.units)
+
+    # --- declaracoes ------------------------------------------------------
+
+    def _parse_dim(self):
+        """Le '(d)' de dimensao. Retorna (lo, hi); lo=None significa 1."""
+        self.advance()  # (
+        lo = hi = None
+        if self.cur().type is T.COLON:
+            self.advance()  # (:hi)
+            hi = self.expr()
+        elif self.cur().type is T.STAR:
+            self.advance()  # (*)
+        else:
+            first = self.expr()
+            if self.cur().type is T.COLON:
+                self.advance()
+                if self.cur().type in (T.COMMA, T.RPAREN):
+                    lo = first
+                else:
+                    lo = first
+                    hi = self.expr()
+            else:
+                hi = first
+        if self.cur().type is T.COMMA:
+            self.error(f"arrays multidimensionais não suportados (apenas 1D) (linha {self.cur().line})")
+        self.expect(T.RPAREN, ")")
+        return lo, hi
+
+    def parse_decl(self, out):
+        ty, char_len = self.parse_type_spec()
 
         is_param = False
+        dim_attr = None
         while True:
             while self.cur().type is T.COMMA:
                 self.advance()
             if self.is_kw("parameter"):
                 is_param = True
                 self.advance()
+            elif self.is_kw("dimension"):
+                self.advance()
+                if self.cur().type is not T.LPAREN:
+                    self.error(f"esperado '(' depois de dimension (linha {self.cur().line})")
+                dim_attr = self._parse_dim()
             elif any(self.is_kw(k) for k in
-                     ("dimension", "allocatable", "save", "intent", "external", "optional")):
+                     ("allocatable", "save", "intent", "external", "optional",
+                      "target", "pointer")):
                 self.advance()
                 if any(self.is_kw(k) for k in ("in", "out", "inout")):
                     self.advance()
@@ -474,25 +740,59 @@ class Parser:
                 self.error(f"esperado nome de variável (linha {self.cur().line})")
             name = self.cur().text
             self.advance()
+
             c_len = char_len
             if ty is VT.CHAR and self.cur().type is T.STAR:
                 self.advance()
                 if self.cur().type is T.INT:
                     c_len = self.cur().ival
                     self.advance()
-            if self.cur().type is T.LPAREN:  # dimensao: ainda nao tratada
-                self.skip_parens()
-            if sym_lookup(name) is None:
-                sym_add(name, ty, c_len)
+                else:
+                    c_len = -1
+
+            lo = hi = None
+            if self.cur().type is T.LPAREN:
+                lo, hi = self._parse_dim()
+            elif dim_attr is not None:
+                lo, hi = dim_attr
+
+            init = None
+            if self.cur().type is T.EQUALS:
+                self.advance()
+                if lo is not None or hi is not None:
+                    self.error(f"inicialização de array não suportada (linha {self.cur().line})")
+                init = self.expr()
+
+            if is_param and init is None:
+                self.error(f"PARAMETER '{name}' sem valor (linha {self.cur().line})")
+
+            sym = self._lookup(name)
+            if sym is None:
+                sym = Sym(name, ty, char_len=c_len, lo=lo, hi=hi,
+                          is_array=(lo is not None or hi is not None),
+                          is_param=is_param, init=init, declared=True)
+                self.scope[name] = sym
+            elif sym.is_dummy or sym.is_result:
+                sym.type = ty
+                sym.char_len = c_len
+                sym.lo = lo
+                sym.hi = hi
+                sym.is_array = (lo is not None or hi is not None)
+                sym.is_param = is_param
+                sym.init = init
+                sym.declared = True
+            else:
+                self.error(f"variável '{name}' declarada duas vezes (linha {self.cur().line})")
 
             decl = Node(NK.DECL)
+            decl.name = name
             decl.type = ty
             decl.is_param = is_param
             decl.char_len = c_len
-            decl.name = name
-            if is_param and self.cur().type is T.EQUALS:
-                self.advance()
-                decl.decl_init = self.expr()
+            decl.is_array = (lo is not None or hi is not None)
+            decl.lo = lo
+            decl.hi = hi
+            decl.decl_init = init
             out.append(decl)
 
             if self.cur().type is T.COMMA:
@@ -502,35 +802,83 @@ class Parser:
 
     # --- expressoes -------------------------------------------------------
 
+    def _parse_index(self, name, sym):
+        self.advance()  # (
+        n = Node(NK.INDEX)
+        n.name = name
+        while True:
+            n.subs.append(self.expr())
+            if self.cur().type is T.COMMA:
+                self.advance()
+                continue
+            break
+        self.expect(T.RPAREN, ")")
+        if len(n.subs) > 1:
+            self.error(f"arrays multidimensionais não suportados (linha {self.cur().line})")
+        return n
+
+    def _call_arg(self):
+        old = self.allow_whole_array
+        self.allow_whole_array = True
+        e = self.expr()
+        self.allow_whole_array = old
+        return e
+
+    def _parse_call_tail(self, name):
+        n = Node(NK.CALL)
+        n.name = name
+        self.advance()  # (
+        if self.cur().type is not T.RPAREN:
+            while True:
+                kw = None
+                if self.cur().type is T.IDENT and self._peek(1).type is T.EQUALS:
+                    kw = self.cur().text
+                    self.advance()
+                    self.advance()
+                e = self._call_arg()
+                n.args.append(e)
+                n.arg_kws.append(kw)
+                if self.cur().type is T.COMMA:
+                    self.advance()
+                    continue
+                break
+        self.expect(T.RPAREN, ")")
+        return n
+
     def primary(self):
         t = self.cur()
         if t.type is T.INT:
             n = Node(NK.INT)
             n.type = VT.INT
             n.ival = t.ival
+            n.line = t.line
             self.advance()
             return n
         if t.type is T.REAL:
             n = Node(NK.REAL)
             n.type = VT.REAL
             n.dval = t.dval
+            n.line = t.line
             self.advance()
             return n
         if t.type is T.STRING:
             n = Node(NK.STRING)
             n.type = VT.STRING
             n.sval = t.text
+            n.line = t.line
             self.advance()
             return n
         if t.type is T.TRUE:
             self.advance()
             n = Node(NK.TRUE)
             n.type = VT.BOOL
+            n.line = t.line
             return n
         if t.type is T.FALSE:
             self.advance()
             n = Node(NK.FALSE)
             n.type = VT.BOOL
+            n.line = t.line
             return n
         if t.type is T.LPAREN:
             self.advance()
@@ -541,20 +889,23 @@ class Parser:
             name = t.text
             self.advance()
             if self.cur().type is T.LPAREN:
-                call = Node(NK.CALL)
-                call.name = name
-                self.advance()
-                if self.cur().type is not T.RPAREN:
-                    while True:
-                        call.children.append(self.expr())
-                        if self.cur().type is T.COMMA:
-                            self.advance()
-                            continue
-                        break
-                self.expect(T.RPAREN, ")")
-                return call
+                sym = self._lookup(name)
+                if sym is not None and sym.is_array:
+                    return self._parse_index(name, sym)
+                return self._parse_call_tail(name)
+            sym = self._lookup(name)
+            if sym is None:
+                self.error(f"variável '{name}' não declarada (linha {t.line})")
+            if sym.is_array:
+                if self.allow_whole_array:
+                    n = Node(NK.VAR)
+                    n.name = name
+                    n.line = t.line
+                    return n
+                self.error(f"array '{name}' usado sem índice (linha {t.line})")
             n = Node(NK.VAR)
             n.name = name
+            n.line = t.line
             return n
         self.error(f"expressão inesperada '{self._desc()}' (linha {t.line})")
 
@@ -653,9 +1004,18 @@ class Parser:
         while not self.at_stmt_end():
             if self.cur().type is not T.IDENT:
                 self.error(f"esperado variável em READ (linha {self.cur().line})")
-            v = Node(NK.VAR)
-            v.name = self.cur().text
+            name = self.cur().text
             self.advance()
+            if self.cur().type is T.LPAREN:
+                sym = self._lookup(name)
+                if sym is None or not sym.is_array:
+                    self.error(f"'{name}' não é um array (linha {self.cur().line})")
+                v = self._parse_index(name, sym)
+            else:
+                if self._lookup(name) is None:
+                    self.error(f"variável '{name}' não declarada (linha {self.cur().line})")
+                v = Node(NK.VAR)
+                v.name = name
             n.children.append(v)
             if self.cur().type is T.COMMA:
                 self.advance()
@@ -794,11 +1154,17 @@ class Parser:
             self.expect(T.LPAREN, "(")
             n.cond = self.expr()
             self.expect(T.RPAREN, ")")
+        elif self.at_stmt_end():
+            n.cond = Node(NK.TRUE)
+            n.cond.type = VT.BOOL
         else:
             if self.cur().type is not T.IDENT:
                 self.error(f"esperado variável de DO (linha {self.cur().line})")
+            vname = self.cur().text
+            if self._lookup(vname) is None:
+                self.error(f"variável '{vname}' não declarada (linha {self.cur().line})")
             v = Node(NK.VAR)
-            v.name = self.cur().text
+            v.name = vname
             self.advance()
             n.do_var = v
             self.expect(T.EQUALS, "=")
@@ -884,6 +1250,34 @@ class Parser:
             self.advance()
         return n
 
+    def call_stmt(self):
+        self.advance()  # call
+        if self.cur().type is not T.IDENT:
+            self.error(f"esperado nome de sub-rotina após 'call' (linha {self.cur().line})")
+        name = self.cur().text
+        self.advance()
+        n = Node(NK.CALLSTMT)
+        n.name = name
+        n.line = self.cur().line
+        if self.cur().type is T.LPAREN:
+            self.advance()
+            if self.cur().type is not T.RPAREN:
+                while True:
+                    kw = None
+                    if self.cur().type is T.IDENT and self._peek(1).type is T.EQUALS:
+                        kw = self.cur().text
+                        self.advance()
+                        self.advance()
+                    e = self._call_arg()
+                    n.args.append(e)
+                    n.arg_kws.append(kw)
+                    if self.cur().type is T.COMMA:
+                        self.advance()
+                        continue
+                    break
+            self.expect(T.RPAREN, ")")
+        return n
+
     # --- comandos -----------------------------------------------------------
 
     def stmt(self):
@@ -902,107 +1296,110 @@ class Parser:
             return self.print_stmt()
         if self.is_kw("stop"):
             return self.stop_stmt()
-        if self.is_kw("exit") or self.is_kw("cycle") or self.is_kw("continue"):
-            n = Node(NK.STOP)
-            n.ival = 0
-            # op: 1 = break (exit), 2 = continue (cycle), 3 = nada (continue do Fortran)
-            if self.is_kw("exit"):
-                n.op = 1
-            elif self.is_kw("cycle"):
-                n.op = 2
-            else:
-                n.op = 3
+        if self.is_kw("exit"):
             self.advance()
-            return n
+            return Node(NK.EXIT)
+        if self.is_kw("cycle"):
+            self.advance()
+            return Node(NK.CYCLE)
+        if self.is_kw("return"):
+            self.advance()
+            return Node(NK.RETURN)
+        if self.is_kw("continue"):
+            self.advance()
+            return Node(NK.NOOP)
+        if self.is_kw("call"):
+            return self.call_stmt()
 
         if self.cur().type is not T.IDENT:
             self.error(f"statement inesperado '{tok_name(self.cur().type)}' (linha {self.cur().line})")
 
         name = self.cur().text
         self.advance()
+
         if self.cur().type is T.EQUALS:
             self.advance()
+            sym = self._lookup(name)
+            if sym is None:
+                self.error(f"variável '{name}' não declarada (linha {self.cur().line})")
+            if sym.is_array:
+                self.error(f"atribuição a array inteiro não suportada (linha {self.cur().line})")
             n = Node(NK.ASSIGN)
             v = Node(NK.VAR)
             v.name = name
             n.lhs = v
             n.rhs = self.expr()
             return n
+
         if self.cur().type is T.LPAREN:
-            n = Node(NK.CALL)
-            n.name = name
-            self.advance()
-            if self.cur().type is not T.RPAREN:
-                while True:
-                    n.children.append(self.expr())
-                    if self.cur().type is T.COMMA:
-                        self.advance()
-                        continue
-                    break
-            self.expect(T.RPAREN, ")")
-            return n
+            sym = self._lookup(name)
+            if sym is not None and sym.is_array:
+                lhs = self._parse_index(name, sym)
+                if self.cur().type is not T.EQUALS:
+                    self.error(f"esperado '=' após índice de array (linha {self.cur().line})")
+                self.advance()
+                n = Node(NK.ASSIGN)
+                n.lhs = lhs
+                n.rhs = self.expr()
+                return n
+            self.error(f"chamada de procedimento sem 'call' (linha {self.cur().line})")
+
         self.error(f"statement não suportado (linha {self.cur().line})")
-
-    def program(self):
-        self.skip_seps()
-        prog = Node(NK.PROGRAM)
-        if self.is_kw("program"):
-            self.advance()
-            if self.cur().type is T.IDENT:
-                prog.name = self.cur().text
-                self.advance()
-            self.skip_seps()
-
-        while self.cur().type is not T.EOF:
-            if self.is_kw("implicit"):
-                self.advance()
-                while not self.at_stmt_end():
-                    self.advance()
-                self.skip_seps()
-                continue
-            if self.is_type_kw():
-                self.parse_decl(prog.children)
-            elif self.is_kw("end"):
-                self.advance()
-                if self.is_kw("program"):
-                    self.advance()
-                if self.cur().type is T.IDENT:
-                    self.advance()
-                break
-            else:
-                prog.children.append(self.stmt())
-            self.skip_seps()
-        return prog
 
 
 # ---------------------------------------------------------------------------
 # Gerador de C
 # ---------------------------------------------------------------------------
 
-def indent(b, n):
-    b.append("    " * n)
+class CodeError(Exception):
+    pass
+
+
+C_KEYWORDS = {
+    "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
+    "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
+    "register", "restrict", "return", "short", "signed", "sizeof", "static", "struct",
+    "switch", "typedef", "union", "unsigned", "void", "volatile", "while",
+}
+
+LIBC = {
+    "printf", "scanf", "exit", "strcpy", "strlen", "abs", "fabs", "sqrt", "sin", "cos",
+    "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh", "exp", "log", "log10",
+    "ceil", "floor", "fmin", "fmax", "fmod", "pow", "trunc", "lround", "main",
+}
+
+RESERVED = C_KEYWORDS | LIBC
+
+
+def cname(name):
+    return name + "_f" if name in RESERVED else name
+
+
+_units = {}
+_current_unit = None
+_current_scope = None
 
 
 def type_c(t):
-    if t is VT.INT or t is VT.BOOL:
+    if t in (VT.INT, VT.BOOL):
         return "int"
-    if t is VT.CHAR or t is VT.STRING:
+    if t in (VT.CHAR, VT.STRING):
         return "char"
     return "double"  # REAL e DOUBLE
 
 
 def fmt_out(t):
-    if t is VT.INT or t is VT.BOOL:
+    if t in (VT.INT, VT.BOOL):
         return "%d"
-    if t is VT.CHAR or t is VT.STRING:
+    if t in (VT.CHAR, VT.STRING):
         return "%s"
     return "%f"
 
 
 def fmt_scan(t):
-    if t is VT.INT or t is VT.BOOL:
+    if t in (VT.INT, VT.BOOL):
         return "%d"
-    if t is VT.CHAR or t is VT.STRING:
+    if t in (VT.CHAR, VT.STRING):
         return "%s"
     return "%lf"
 
@@ -1013,6 +1410,44 @@ C_OPS = {
     T.EQ: " == ", T.NE: " != ", T.LT: " < ", T.LE: " <= ", T.GT: " > ", T.GE: " >= ",
     T.AND: " && ", T.OR: " || ",
 }
+
+MATH_FUNCS = {
+    "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh",
+    "tanh", "exp", "log", "log10", "ceiling", "floor", "pow",
+}
+
+
+def c_double(d):
+    s = "%.16g" % d
+    if not any(ch in ".eEnN" for ch in s):
+        s += ".0"
+    return s
+
+
+def c_string(s):
+    out = []
+    for ch in s:
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def escape_format(s):
+    out = []
+    for ch in s:
+        if ch == '"':
+            out.append('\\"')
+        elif ch == "\\":
+            out.append("\\\\")
+        elif ch == "%":
+            out.append("%%")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 
 def expr_type(n):
@@ -1028,8 +1463,11 @@ def expr_type(n):
     if k in (NK.TRUE, NK.FALSE):
         return VT.BOOL
     if k is NK.VAR:
-        s = sym_lookup(n.name)
-        return s.type if s else VT.REAL
+        sym = _current_scope.get(n.name)
+        return sym.type if sym else VT.REAL
+    if k is NK.INDEX:
+        sym = _current_scope.get(n.name)
+        return sym.type if sym else VT.REAL
     if k is NK.UNARY:
         return VT.BOOL if n.op == T.NOT else expr_type(n.lhs)
     if k is NK.BINARY:
@@ -1041,124 +1479,23 @@ def expr_type(n):
             return VT.REAL
         return VT.INT
     if k is NK.CALL:
-        if n.name in ("int", "nint", "aint", "len"):
+        unit = _units.get(n.name)
+        if unit is not None:
+            if unit.kind != "function":
+                raise CodeError(f"'{n.name}' é uma sub-rotina, não uma função")
+            rsym = unit.syms.get(unit.result)
+            return rsym.type if rsym else VT.REAL
+        if n.name in ("int", "nint", "aint", "len", "size"):
             return VT.INT
         if n.name == "mod":
-            a = expr_type(n.children[0]) if n.children else VT.REAL
+            a = expr_type(n.args[0]) if n.args else VT.REAL
             return VT.INT if a is VT.INT else VT.REAL
+        if n.name in ("min", "max"):
+            if n.args and all(expr_type(a) is VT.INT for a in n.args):
+                return VT.INT
+            return VT.REAL
         return VT.REAL
     return VT.REAL
-
-
-def c_double(d):
-    s = "%.16g" % d
-    if not any(ch in ".eEnN" for ch in s):
-        s += ".0"
-    return s
-
-
-def c_string(s):
-    """Literal C de string usado como argumento (nao e string de formato)."""
-    out = []
-    for ch in s:
-        if ch == '"':
-            out.append('\\"')
-        elif ch == "\\":
-            out.append("\\\\")
-        else:
-            out.append(ch)
-    return '"' + "".join(out) + '"'
-
-
-def escape_format(s):
-    """Escapa texto que vai dentro de printf("...")."""
-    out = []
-    for ch in s:
-        if ch == '"':
-            out.append('\\"')
-        elif ch == "\\":
-            out.append("\\\\")
-        elif ch == "%":
-            out.append("%%")
-        else:
-            out.append(ch)
-    return "".join(out)
-
-
-def emit_args(args, b):
-    for i, a in enumerate(args):
-        if i > 0:
-            b.append(", ")
-        emit_expr(a, b)
-
-
-MATH_FUNCS = {
-    "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh",
-    "tanh", "exp", "log", "log10", "ceiling", "floor", "pow",
-}
-
-
-def emit_call(n, b):
-    f = n.name
-    if f in MATH_FUNCS:
-        if f == "log10":
-            b.append("log10")
-        elif f == "ceiling":
-            b.append("ceil")
-        else:
-            b.append(f)
-        b.append("(")
-        emit_args(n.children, b)
-        b.append(")")
-        return
-    if f == "abs":
-        t = expr_type(n.children[0]) if n.children else VT.REAL
-        b.append("abs(" if t is VT.INT else "fabs(")
-        emit_args(n.children, b)
-        b.append(")")
-        return
-    if f in ("min", "max"):
-        b.append("fmin(" if f == "min" else "fmax(")
-        emit_args(n.children, b)
-        b.append(")")
-        return
-    if f == "mod":
-        t = expr_type(n.children[0]) if n.children else VT.REAL
-        if t is VT.INT:
-            b.append("(")
-            emit_expr(n.children[0], b)
-            b.append(" % ")
-            emit_expr(n.children[1], b)
-            b.append(")")
-        else:
-            b.append("fmod(")
-            emit_args(n.children, b)
-            b.append(")")
-        return
-    if f == "int":
-        b.append("(int)(")
-        emit_args(n.children, b)
-        b.append(")")
-        return
-    if f in ("real", "dble"):
-        b.append("(double)(")
-        emit_args(n.children, b)
-        b.append(")")
-        return
-    if f == "nint":
-        b.append("(int)lround(")
-        emit_args(n.children, b)
-        b.append(")")
-        return
-    if f == "aint":
-        b.append("trunc(")
-        emit_args(n.children, b)
-        b.append(")")
-        return
-    b.append(f)
-    b.append("(")
-    emit_args(n.children, b)
-    b.append(")")
 
 
 def emit_expr(n, b):
@@ -1174,7 +1511,9 @@ def emit_expr(n, b):
     elif k is NK.FALSE:
         b.append("0")
     elif k is NK.VAR:
-        b.append(n.name)
+        emit_var(n.name, b)
+    elif k is NK.INDEX:
+        emit_index(n, b)
     elif k is NK.UNARY:
         if n.op == T.NOT:
             b.append("!(")
@@ -1187,11 +1526,18 @@ def emit_expr(n, b):
             b.append(")")
     elif k is NK.BINARY:
         if n.op == T.STARSTAR:
-            b.append("pow(")
-            emit_expr(n.lhs, b)
-            b.append(", ")
-            emit_expr(n.rhs, b)
-            b.append(")")
+            if expr_type(n.lhs) is VT.INT and expr_type(n.rhs) is VT.INT:
+                b.append("fc_ipow(")
+                emit_expr(n.lhs, b)
+                b.append(", ")
+                emit_expr(n.rhs, b)
+                b.append(")")
+            else:
+                b.append("pow(")
+                emit_expr(n.lhs, b)
+                b.append(", ")
+                emit_expr(n.rhs, b)
+                b.append(")")
         else:
             b.append("(")
             emit_expr(n.lhs, b)
@@ -1204,16 +1550,283 @@ def emit_expr(n, b):
         b.append("0")
 
 
-def emit_declaration(n, b, ind):
+def emit_var(name, b):
+    sym = _current_scope.get(name)
+    if sym is None:
+        raise CodeError(f"variável '{name}' não declarada")
+    if sym.is_result:
+        b.append(cname(_current_unit.name) + "_ret")
+    elif sym.is_dummy and not sym.is_array and sym.type not in (VT.CHAR, VT.STRING):
+        b.append("(*")
+        b.append(cname(name))
+        b.append(")")
+    else:
+        b.append(cname(name))
+
+
+def emit_index(n, b):
+    sym = _current_scope.get(n.name)
+    if sym is None or not sym.is_array:
+        raise CodeError(f"'{n.name}' não é um array")
+    name = cname(n.name)
+    b.append(name)
+    b.append("[")
+    idx = n.subs[0]
+    lo = sym.lo
+    hi = sym.hi
+    if hi is not None:
+        b.append("fc_idx(")
+        emit_expr(idx, b)
+        b.append(", ")
+        if lo is not None:
+            emit_expr(lo, b)
+        else:
+            b.append("1")
+        b.append(", ")
+        emit_expr(hi, b)
+        b.append(", ")
+        b.append(c_string(name))
+        b.append(")")
+        b.append(" - ")
+        if lo is not None:
+            b.append("(")
+            emit_expr(lo, b)
+            b.append(")")
+        else:
+            b.append("1")
+    else:
+        if lo is not None:
+            b.append("(")
+            emit_expr(idx, b)
+            b.append(" - (")
+            emit_expr(lo, b)
+            b.append("))")
+        else:
+            b.append("(")
+            emit_expr(idx, b)
+            b.append(" - 1)")
+    b.append("]")
+
+
+def emit_array_size(sym, b):
+    if sym.hi is None:
+        raise CodeError("tamanho de array assumido é desconhecido")
+    if sym.lo is None:
+        emit_expr(sym.hi, b)
+    else:
+        b.append("(")
+        emit_expr(sym.hi, b)
+        b.append(" - (")
+        emit_expr(sym.lo, b)
+        b.append(") + 1)")
+
+
+def emit_args(args, b):
+    for i, a in enumerate(args):
+        if i > 0:
+            b.append(", ")
+        emit_expr(a, b)
+
+
+def emit_minmax(f, args, b):
+    ints = all(expr_type(a) is VT.INT for a in args)
+    fn = ("fc_imin" if ints else "fmin") if f == "min" else ("fc_imax" if ints else "fmax")
+    for _ in range(len(args) - 1):
+        b.append(fn)
+        b.append("(")
+    emit_expr(args[0], b)
+    for a in args[1:]:
+        b.append(", ")
+        emit_expr(a, b)
+        b.append(")")
+
+
+def emit_actual_arg(unit, param, arg, b):
+    sym = unit.syms.get(param)
+    if sym is None:
+        raise CodeError(f"parâmetro '{param}' de '{unit.name}' não declarado")
+    is_array = sym.is_array
+    is_char = sym.type in (VT.CHAR, VT.STRING)
+    if is_array or is_char:
+        if arg.kind is NK.VAR:
+            b.append(cname(arg.name))
+            return
+        if arg.kind is NK.INDEX:
+            b.append("&(")
+            emit_index(arg, b)
+            b.append(")")
+            return
+        if arg.kind is NK.STRING:
+            b.append(c_string(arg.sval))
+            return
+        raise CodeError("argumento deve ser um array ou variável")
+    # escalar passado por referencia
+    if arg.kind is NK.VAR:
+        b.append("&")
+        b.append(cname(arg.name))
+        return
+    if arg.kind is NK.INDEX:
+        b.append("&(")
+        emit_index(arg, b)
+        b.append(")")
+        return
+    b.append("&(")
+    b.append(type_c(sym.type))
+    b.append("){")
+    emit_expr(arg, b)
+    b.append("}")
+
+
+def emit_user_call(unit, args, arg_kws, b):
+    formal = unit.params
+    matched = [None] * len(formal)
+    any_named = False
+    for i, a in enumerate(args):
+        kw = arg_kws[i]
+        if kw is not None:
+            any_named = True
+            if kw not in formal:
+                raise CodeError(f"argumento nomeado '{kw}' desconhecido em '{unit.name}'")
+            j = formal.index(kw)
+            if matched[j] is not None:
+                raise CodeError(f"argumento '{kw}' duplicado em '{unit.name}'")
+            matched[j] = a
+        else:
+            if any_named:
+                raise CodeError("argumento posicional após argumento nomeado")
+            if i >= len(formal):
+                raise CodeError(f"muitos argumentos para '{unit.name}'")
+            matched[i] = a
+    for j in range(len(formal)):
+        if matched[j] is None:
+            raise CodeError(f"argumento '{formal[j]}' ausente na chamada de '{unit.name}'")
+    b.append(cname(unit.name))
+    b.append("(")
+    for j in range(len(formal)):
+        if j > 0:
+            b.append(", ")
+        emit_actual_arg(unit, formal[j], matched[j], b)
+    b.append(")")
+
+
+def emit_call(n, b):
+    unit = _units.get(n.name)
+    if unit is not None:
+        emit_user_call(unit, n.args, n.arg_kws, b)
+        return
+
+    f = n.name
+    if any(kw is not None for kw in n.arg_kws):
+        raise CodeError(f"argumentos nomeados não suportados na intrínseca '{f}'")
+    args = n.args
+
+    if f == "size":
+        if len(args) != 1:
+            raise CodeError("size() espera 1 argumento")
+        arg = args[0]
+        if arg.kind is not NK.VAR:
+            raise CodeError("size() espera o nome de um array")
+        sym = _current_scope.get(arg.name)
+        if sym is None or not sym.is_array:
+            raise CodeError(f"'{arg.name}' não é um array")
+        emit_array_size(sym, b)
+        return
+    if f in MATH_FUNCS:
+        if f == "log10":
+            b.append("log10")
+        elif f == "ceiling":
+            b.append("ceil")
+        else:
+            b.append(f)
+        b.append("(")
+        emit_args(args, b)
+        b.append(")")
+        return
+    if f == "abs":
+        t = expr_type(args[0]) if args else VT.REAL
+        b.append("abs(" if t is VT.INT else "fabs(")
+        emit_args(args, b)
+        b.append(")")
+        return
+    if f in ("min", "max"):
+        if not args:
+            raise CodeError(f"{f}() espera argumentos")
+        emit_minmax(f, args, b)
+        return
+    if f == "mod":
+        t = expr_type(args[0]) if args else VT.REAL
+        if t is VT.INT:
+            b.append("(")
+            emit_expr(args[0], b)
+            b.append(" % ")
+            emit_expr(args[1], b)
+            b.append(")")
+        else:
+            b.append("fmod(")
+            emit_args(args, b)
+            b.append(")")
+        return
+    if f == "int":
+        b.append("(int)(")
+        emit_args(args, b)
+        b.append(")")
+        return
+    if f in ("real", "dble"):
+        b.append("(double)(")
+        emit_args(args, b)
+        b.append(")")
+        return
+    if f == "nint":
+        b.append("(int)lround(")
+        emit_args(args, b)
+        b.append(")")
+        return
+    if f == "aint":
+        b.append("trunc(")
+        emit_args(args, b)
+        b.append(")")
+        return
+    if f == "len":
+        b.append("(int)strlen(")
+        emit_args(args, b)
+        b.append(")")
+        return
+    raise CodeError(f"procedimento '{f}' não definido")
+
+
+def emit_declaration(n, sym, b, ind):
     indent(b, ind)
-    if n.type is VT.CHAR and n.char_len > 0:
-        b.append(f"char {n.name}[{n.char_len + 1}];\n")
-    elif n.is_param and n.decl_init is not None:
-        b.append(f"const {type_c(n.type)} {n.name} = ")
+    if n.type in (VT.CHAR, VT.STRING):
+        if n.is_array:
+            raise CodeError("arrays de CHARACTER não suportados")
+        if sym is not None and sym.is_dummy and n.char_len <= 0:
+            b.append(f"char *{cname(n.name)};\n")
+        else:
+            size = n.char_len + 1 if n.char_len > 0 else 2
+            b.append(f"char {cname(n.name)}[{size}];\n")
+        return
+    if n.is_array:
+        if sym is not None and sym.is_dummy:
+            b.append(f"{type_c(n.type)} *{cname(n.name)};\n")
+        else:
+            b.append(f"{type_c(n.type)} {cname(n.name)}[")
+            emit_array_size(sym, b)
+            b.append("];\n")
+        return
+    if n.is_param and n.decl_init is not None:
+        b.append(f"const {type_c(n.type)} {cname(n.name)} = ")
+        emit_expr(n.decl_init, b)
+        b.append(";\n")
+    elif n.decl_init is not None:
+        b.append(f"{type_c(n.type)} {cname(n.name)} = ")
         emit_expr(n.decl_init, b)
         b.append(";\n")
     else:
-        b.append(f"{type_c(n.type)} {n.name};\n")
+        b.append(f"{type_c(n.type)} {cname(n.name)};\n")
+
+
+def indent(b, n):
+    b.append("    " * n)
 
 
 def emit_block(block, b, ind):
@@ -1225,7 +1838,6 @@ def emit_block(block, b, ind):
 
 
 def emit_if(n, b, ind):
-    # IF e SELECT CASE geram a mesma cadeia if / else if / else
     for i, cond in enumerate(n.cases):
         indent(b, ind)
         b.append("if (" if i == 0 else "else if (")
@@ -1238,6 +1850,19 @@ def emit_if(n, b, ind):
         emit_block(n.default_block, b, ind)
 
 
+def emit_read_target(c, b):
+    if c.kind is NK.VAR:
+        sym = _current_scope.get(c.name)
+        if sym is not None and sym.type in (VT.CHAR, VT.STRING):
+            b.append(cname(c.name))
+        else:
+            b.append("&")
+            emit_var(c.name, b)
+    elif c.kind is NK.INDEX:
+        b.append("&")
+        emit_index(c, b)
+
+
 def _digits(f, i, n):
     v = 0
     while i < n and f[i] in DIGIT:
@@ -1247,10 +1872,6 @@ def _digits(f, i, n):
 
 
 def emit_desc(f, i, n):
-    """Processa um descritor de formato Fortran a partir de f[i].
-
-    Retorna (novo_i, pedaco_de_formato_C, consome_argumento).
-    """
     d = f[i].upper()
     i += 1
     if d == "I":
@@ -1287,7 +1908,6 @@ def emit_desc(f, i, n):
         return i, "%g", True
     if d == "X":
         return i, " ", False
-    # descritor desconhecido: consome o restante do token
     while i < n and (f[i].isalnum() or f[i] in ".+-"):
         i += 1
     return i, "", False
@@ -1311,7 +1931,7 @@ def emit_format_write(n, b, ind):
         if c.isspace() or c == ",":
             i += 1
             continue
-        if c in "'\"":  # texto literal dentro do formato
+        if c in "'\"":
             q = c
             i += 1
             while i < length and f[i] != q:
@@ -1330,7 +1950,7 @@ def emit_format_write(n, b, ind):
             if i < length and f[i] == q:
                 i += 1
             continue
-        if c == "/":  # nova linha
+        if c == "/":
             fmt.append("\\n")
             i += 1
             continue
@@ -1376,29 +1996,31 @@ def emit_format_write(n, b, ind):
 def emit_stmt(n, b, ind):
     k = n.kind
     if k is NK.DECL:
-        emit_declaration(n, b, ind)
+        sym = _current_scope.get(n.name)
+        emit_declaration(n, sym, b, ind)
     elif k is NK.ASSIGN:
-        s = sym_lookup(n.lhs.name)
         indent(b, ind)
-        if s is not None and s.type is VT.CHAR:
-            b.append("strcpy(")
-            emit_expr(n.lhs, b)
-            b.append(", ")
-            emit_expr(n.rhs, b)
-            b.append(");\n")
-        else:
-            emit_expr(n.lhs, b)
-            b.append(" = ")
-            emit_expr(n.rhs, b)
-            b.append(";\n")
+        if n.lhs.kind is NK.VAR:
+            sym = _current_scope.get(n.lhs.name)
+            if sym is not None and sym.type in (VT.CHAR, VT.STRING):
+                b.append("strcpy(")
+                emit_expr(n.lhs, b)
+                b.append(", ")
+                emit_expr(n.rhs, b)
+                b.append(");\n")
+                return
+        emit_expr(n.lhs, b)
+        b.append(" = ")
+        emit_expr(n.rhs, b)
+        b.append(";\n")
     elif k is NK.READ:
         indent(b, ind)
         b.append('scanf("')
         b.append(" ".join(fmt_scan(expr_type(c)) for c in n.children))
         b.append('"')
         for c in n.children:
-            b.append(", &")
-            emit_expr(c, b)
+            b.append(", ")
+            emit_read_target(c, b)
         b.append(");\n")
     elif k is NK.WRITE:
         if n.write_fmt:
@@ -1449,49 +2071,160 @@ def emit_stmt(n, b, ind):
     elif k is NK.SELECT:
         emit_if(n, b, ind)
     elif k is NK.STOP:
-        if n.op == 1:
-            indent(b, ind)
-            b.append("break;\n")
-            return
-        if n.op == 2:
-            indent(b, ind)
-            b.append("continue;\n")
-            return
-        if n.op == 3:
-            return
         if n.sval is not None:
             indent(b, ind)
             b.append('printf("%s\\n", ')
             b.append(c_string(n.sval))
             b.append(");\n")
         indent(b, ind)
-        b.append(f"return {n.ival};\n")
-    elif k is NK.CALL:
+        b.append(f"exit({n.ival});\n")
+    elif k is NK.EXIT:
         indent(b, ind)
-        emit_call(n, b)
+        b.append("break;\n")
+    elif k is NK.CYCLE:
+        indent(b, ind)
+        b.append("continue;\n")
+    elif k is NK.RETURN:
+        indent(b, ind)
+        if _current_unit is None:
+            b.append("return 0;\n")
+        elif _current_unit.kind == "function":
+            b.append("return ")
+            b.append(cname(_current_unit.name))
+            b.append("_ret;\n")
+        else:
+            b.append("return;\n")
+    elif k is NK.CALLSTMT:
+        unit = _units.get(n.name)
+        if unit is None:
+            raise CodeError(f"sub-rotina '{n.name}' não definida")
+        if unit.kind != "subroutine":
+            raise CodeError(f"'{n.name}' é uma função, não pode ser chamada com 'call'")
+        indent(b, ind)
+        emit_user_call(unit, n.args, n.arg_kws, b)
         b.append(";\n")
+    elif k is NK.NOOP:
+        pass
 
 
-def generate_c(root):
-    b = [
-        "#include <stdio.h>\n",
-        "#include <stdlib.h>\n",
-        "#include <string.h>\n",
-        "#include <math.h>\n\n",
-        "int main(void) {\n",
-    ]
+def emit_body(stmts, syms, b, ind, unit):
     any_decl = False
-    for c in root.children:
-        if c.kind is NK.DECL:
-            emit_declaration(c, b, 1)
+    for s in stmts:
+        if s.kind is NK.DECL:
             any_decl = True
+            sym = syms.get(s.name)
+            if sym is not None and sym.is_dummy:
+                continue
+            if unit is not None and unit.kind == "function" and s.name == unit.result:
+                continue
+            emit_declaration(s, sym, b, ind)
     if any_decl:
         b.append("\n")
-    for c in root.children:
-        if c.kind is not NK.DECL:
-            emit_stmt(c, b, 1)
+    for s in stmts:
+        if s.kind is not NK.DECL:
+            emit_stmt(s, b, ind)
+
+
+def _param_signature(unit):
+    sig = []
+    for p in unit.params:
+        sym = unit.syms.get(p)
+        if sym is None:
+            raise CodeError(f"parâmetro '{p}' de '{unit.name}' não declarado")
+        if sym.is_array:
+            sig.append(f"{type_c(sym.type)} *{cname(p)}")
+        elif sym.type in (VT.CHAR, VT.STRING):
+            sig.append(f"char *{cname(p)}")
+        else:
+            sig.append(f"{type_c(sym.type)} *{cname(p)}")
+    return ", ".join(sig)
+
+
+def emit_prototype(unit, b):
+    if unit.kind == "function":
+        rsym = unit.syms.get(unit.result)
+        rtype = rsym.type if rsym else VT.REAL
+        ret = type_c(rtype)
+    else:
+        ret = "void"
+    b.append(f"{ret} {cname(unit.name)}({_param_signature(unit)});\n")
+
+
+def emit_unit(unit, b):
+    global _current_unit, _current_scope
+    _current_unit = unit
+    _current_scope = unit.syms
+    if unit.kind == "function":
+        rsym = unit.syms.get(unit.result)
+        rtype = rsym.type if rsym else VT.REAL
+        b.append(f"{type_c(rtype)} {cname(unit.name)}({_param_signature(unit)}) {{\n")
+        b.append(f"    {type_c(rtype)} {cname(unit.name)}_ret;\n")
+    else:
+        b.append(f"void {cname(unit.name)}({_param_signature(unit)}) {{\n")
+    emit_body(unit.body, unit.syms, b, 1, unit)
+    if unit.kind == "function":
+        b.append(f"    return {cname(unit.name)}_ret;\n")
+    b.append("}\n\n")
+
+
+def resolve_implicit_types(units):
+    for u in units:
+        for p in u.params:
+            sym = u.syms.get(p)
+            if sym is not None and not sym.declared:
+                sym.type = implicit_type(p)
+                sym.declared = True
+        if u.kind == "function":
+            rsym = u.syms.get(u.result)
+            if rsym is not None and not rsym.declared:
+                rsym.type = implicit_type(u.result)
+                rsym.declared = True
+
+
+_PRELUDE = (
+    "#include <stdio.h>\n"
+    "#include <stdlib.h>\n"
+    "#include <string.h>\n"
+    "#include <math.h>\n\n"
+    "static long fc_idx(long i, long lo, long hi, const char *name) {\n"
+    "    if (i < lo || i > hi) {\n"
+    "        fprintf(stderr, \"indice fora do intervalo em '%s': %ld (de %ld a %ld)\\n\", name, i, lo, hi);\n"
+    "        exit(1);\n"
+    "    }\n"
+    "    return i;\n"
+    "}\n\n"
+    "static int fc_imin(int a, int b) { return a < b ? a : b; }\n"
+    "static int fc_imax(int a, int b) { return a > b ? a : b; }\n"
+    "static long fc_ipow(long a, long b) { long r = 1; while (b > 0) { if (b & 1) r *= a; a *= a; b >>= 1; } return r; }\n\n"
+)
+
+
+def generate_c(prog):
+    global _units, _current_unit, _current_scope
+    _units = {}
+    for u in prog.units:
+        if u.name in _units:
+            raise CodeError(f"unidade '{u.name}' definida duas vezes")
+        _units[u.name] = u
+
+    resolve_implicit_types(prog.units)
+
+    b = [_PRELUDE]
+
+    for u in prog.units:
+        emit_prototype(u, b)
+    b.append("\n")
+
+    _current_unit = None
+    _current_scope = prog.main_syms
+    b.append("int main(void) {\n")
+    emit_body(prog.main_body, prog.main_syms, b, 1, None)
     b.append("    return 0;\n")
-    b.append("}\n")
+    b.append("}\n\n")
+
+    for u in prog.units:
+        emit_unit(u, b)
+
     return "".join(b)
 
 
@@ -1512,14 +2245,23 @@ def main(argv):
         print(f"erro: nao foi possivel abrir '{src_path}'", file=sys.stderr)
         return 1
 
-    toks = lex(src)
+    try:
+        toks = lex(src)
+    except LexError as e:
+        print(f"erro lexico: {e}", file=sys.stderr)
+        return 1
+
     try:
         prog = Parser(toks).program()
     except ParseError as e:
         print(f"erro de parsing: {e}", file=sys.stderr)
         return 1
 
-    code = generate_c(prog)
+    try:
+        code = generate_c(prog)
+    except CodeError as e:
+        print(f"erro de geracao: {e}", file=sys.stderr)
+        return 1
 
     out = argv[2] if len(argv) >= 3 else os.path.splitext(src_path)[0] + ".c"
     try:
