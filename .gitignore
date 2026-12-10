@@ -1,5 +1,10 @@
 # Binarios compilados
 *.exe
+demo.ps1
+
+# Cache do Python
+__pycache__/
+*.pyc
 
 # Codigo C gerado pelo transpilador nos testes
 /tests/*.c
