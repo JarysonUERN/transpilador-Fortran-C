@@ -60,7 +60,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1
 
 ## 4. Análise léxica — tokens suportados
 
-O analisador léxico (`lex`, em `fortc.py`) reconhece os seguintes tokens.
+O analisador léxico (`lex`, em `src/lexer.py`) reconhece os seguintes tokens.
 
 ### 4.1 Literais dos tipos de dados
 
@@ -236,7 +236,13 @@ Não implementado (limitações conhecidas):
 ## 9. Estrutura do projeto
 
 ```
-fortc.py             transpilador (lexer, parser, gerador de C)
+fortc.py             ponto de entrada (chama src/cli.py)
+src/tokens.py        enums de tokens, nós da AST e tipos
+src/lexer.py         analisador léxico
+src/ast.py           nós da AST, símbolos e unidades de programa
+src/parser.py        analisador sintático (descendente recursivo)
+src/codegen.py       gerador de código C
+src/cli.py           driver de linha de comando
 tests/*.f90          exemplos e casos de teste
 tests/run_tests.ps1  script de teste (transpila, compila e executa)
 ```
