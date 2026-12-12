@@ -17,18 +17,49 @@ Repositório: <https://github.com/JarysonUERN/transpilador-Fortran-C>
 
 ## 2. Justificativa
 
-O Fortran ainda é amplamente usado em computação científica e em códigos legados de
-engenharia (simulações numéricas, cálculo estrutural, física), mas exige um compilador
-Fortran dedicado e integra mal com o ecossistema atual de *build* e de *deploy*. O C, por
-outro lado, está disponível em praticamente qualquer plataforma, é o alvo natural de
-compilação (por exemplo, para rodar no navegador via **WebAssembly/Emscripten**) e tem
-enorme base de ferramentas e bibliotecas.
+OO Fortran ainda é amplamente usado em computação científica e em códigos legados de
+engenharia (simulações numéricas, cálculo estrutural, física, modelagem climática e
+meteorológica). Boa parte desses programas foi escrita e validada ao longo de décadas, e
+bibliotecas numéricas de referência, como BLAS e LAPACK, têm origem em Fortran. Apesar
+disso, a linguagem exige um compilador dedicado e se integra mal ao ecossistema atual de
+*build* e de *deploy*. O C, por outro lado, está disponível em praticamente qualquer
+plataforma, é o alvo natural de compilação (por exemplo, para rodar no navegador via
+**WebAssembly/Emscripten**) e conta com enorme base de ferramentas e bibliotecas.
 
-Este trabalho é importante porque automatiza a migração de programas Fortran para C99,
-preservando a semântica dos programas de entrada e eliminando a necessidade de reescrever
-manualmente códigos que já foram validados. O transpilador serve tanto de ferramenta de
-portabilidade quanto de material didático para estudo de compiladores (análise léxica,
-sintática e geração de código).
+Um exemplo típico é a resolução da equação do calor unidimensional por diferenças finitas,
+problema clássico de simulação numérica. Em Fortran, o código é escrito de forma natural,
+com arrays indexados a partir de 1:
+
+    do t = 1, passos
+      do i = 2, n - 1
+        unovo(i) = u(i) + alfa*dt/(dx*dx) * (u(i+1) - 2.0*u(i) + u(i-1))
+      end do
+      ...
+    end do
+
+Em C99, o mesmo trecho precisa ser reescrito com índices a partir de 0, o que altera
+todos os acessos a arrays (`u(i)` torna-se `u[i-1]`, `u(i+1)` torna-se `u[i]`, e assim por
+diante):
+
+    for (int t = 1; t <= passos; t++) {
+        for (int i = 2; i <= n - 1; i++) {
+            unovo[i-1] = u[i-1] + alfa*dt/(dx*dx) * (u[i] - 2.0f*u[i-1] + u[i-2]);
+        }
+        ...
+    }
+
+Esse tipo de conversão é mecânica, mas propensa a erros quando feita à mão (deslocamentos
+de índice esquecidos, limites de laço incorretos, diferenças entre `DO` inclusivo e `for`
+com condição), e o risco cresce com o tamanho do código. Em simulações numéricas, um erro
+de apenas uma posição no índice pode produzir resultados plausíveis porém incorretos, o que
+dificulta a detecção do problema. Automatizar a tradução elimina essa classe de erros e
+evita a necessidade de reescrever e revalidar manualmente códigos que já foram testados.
+
+Este trabalho é, portanto, importante porque automatiza a migração de programas Fortran
+para C99, preservando a semântica dos programas de entrada. Além disso, o transpilador
+serve como ferramenta de portabilidade e como material didático para o estudo de
+compiladores, cobrindo análise léxica, análise sintática, análise semântica (como o
+tratamento de índices e tipos) e geração de código.
 
 ## 3. Requisitos e execução
 
