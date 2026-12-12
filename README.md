@@ -278,7 +278,7 @@ tests/*.f90          exemplos e casos de teste
 tests/run_tests.ps1  script de teste (transpila, compila e executa)
 ```
 
-Os arquivos `.c` e `.exe` gerados em `tests/` estão no `.gitignore`.
+Os arquivos `.exe` gerados em `tests/` estão no `.gitignore`; os `.c` gerados são versionados.
 
 ## 10. Testes
 
